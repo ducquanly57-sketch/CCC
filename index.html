@@ -1,0 +1,440 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import { Calculator, Leaf, Truck, Droplet, Activity, Info, ChevronDown, ChevronUp, Save } from 'lucide-react';
+
+// --- 核心常量与排放因子 (基于论文案例数据估算) ---
+// 注意：实际科研中需要精确数据库，此处使用论文案例章节(第4章)的推算值作为演示
+const EMISSION_FACTORS = {
+  // 饲料原料生产 (kg CO2-eq / kg 原料) - 基于质量分配法
+  feedProduction: {
+    corn: 0.39,   // 玉米
+    soymeal: 0.12, // 豆粕
+    wheatBran: 0.28, // 麦麸
+    additives: 1.5 // 预混料/添加剂 (估算)
+  },
+  // 运输排放 (kg CO2-eq / t / km)
+  transport: 0.0001, // 假设满载与空载综合系数
+  // 肠道发酵 (kg CO2-eq / 头 / 年)
+  enteric: {
+    sow: 12.7, // 母猪 (估算折合)
+    finishing: 8.2, // 育肥猪
+    piglet: 2.5 // 仔猪
+  },
+  // 粪便管理 (kg CO2-eq / 头 / 年) - 随处理方式变化
+  manure: {
+    // 传统氧化塘 (高排放)
+    traditional: {
+      sow: 600,
+      finishing: 200, 
+      piglet: 30
+    },
+    // 厌氧发酵 + 沼气回收 (低排放，论文推荐)
+    biogas: {
+      sow: 144, // 约减少76%
+      finishing: 48,
+      piglet: 7.2
+    }
+  },
+  // 能源消耗 (kg CO2-eq / kWh 或 kg)
+  energy: {
+    electricity: 0.88, // 华北电网
+    diesel: 3.16
+  }
+};
+
+const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042'];
+
+const PigCarbonFootprintCalculator = () => {
+  // --- 状态管理 ---
+  
+  // 1. 基础生产数据
+  const [productionData, setProductionData] = useState({
+    annualOutputLW: 139092 * 110, // 年出栏总活重 (kg)，默认案例数据
+    fcr: 2.68, // 料肉比 (Feed Conversion Ratio)
+  });
+
+  // 2. 猪群结构 (头数)
+  const [herdStructure, setHerdStructure] = useState({
+    sows: 7200, // 母猪
+    piglets: 18857, // 保育仔猪
+    finishing: 59160 // 育肥猪
+  });
+
+  // 3. 饲料组成与来源
+  const [feedInputs, setFeedInputs] = useState({
+    cornRatio: 63, // %
+    soyRatio: 18, // %
+    wheatRatio: 13, // %
+    cornDist: 325, // km
+    soyDist: 493, // km
+    wheatDist: 30, // km
+    fertilizerReduction: 0, // 氮肥减量比例 % (减排情景)
+  });
+
+  // 4. 能源与粪便管理
+  const [farmManagement, setFarmManagement] = useState({
+    electricity: 9671000, // kWh
+    diesel: 17650, // kg
+    manureSystem: 'biogas', // 'traditional' | 'biogas'
+    biogasRecovery: true // 是否回收沼气发电
+  });
+
+  // --- 计算逻辑 ---
+
+  const results = useMemo(() => {
+    // A. 饲料生产环节 (Feed Production)
+    // 总饲料消耗量 = 总活重 * 料肉比
+    const totalFeed = productionData.annualOutputLW * productionData.fcr;
+    
+    // 各原料量
+    const cornAmount = totalFeed * (feedInputs.cornRatio / 100);
+    const soyAmount = totalFeed * (feedInputs.soyRatio / 100);
+    const wheatAmount = totalFeed * (feedInputs.wheatRatio / 100);
+    
+    // 种植排放 (考虑氮肥减量情景)
+    // 假设氮肥施用占作物种植排放的40%左右(论文数据)，减量只影响这部分
+    const nFertilizerFactor = 1 - (feedInputs.fertilizerReduction / 100);
+    
+    const calcCropEmission = (amount, baseFactor) => {
+      const fertilizerPart = baseFactor * 0.4 * nFertilizerFactor;
+      const otherPart = baseFactor * 0.6;
+      return amount * (fertilizerPart + otherPart);
+    };
+
+    const cropEmissions = 
+      calcCropEmission(cornAmount, EMISSION_FACTORS.feedProduction.corn) +
+      calcCropEmission(soyAmount, EMISSION_FACTORS.feedProduction.soymeal) +
+      calcCropEmission(wheatAmount, EMISSION_FACTORS.feedProduction.wheatBran);
+
+    // 运输排放
+    const transportEmissions = 
+      (cornAmount * feedInputs.cornDist * EMISSION_FACTORS.transport) +
+      (soyAmount * feedInputs.soyDist * EMISSION_FACTORS.transport) +
+      (wheatAmount * feedInputs.wheatDist * EMISSION_FACTORS.transport);
+
+    const totalFeedEmissions = cropEmissions + transportEmissions;
+
+    // B. 肠道发酵 (Enteric Fermentation)
+    const entericEmissions = 
+      (herdStructure.sows * EMISSION_FACTORS.enteric.sow) +
+      (herdStructure.finishing * EMISSION_FACTORS.enteric.finishing) +
+      (herdStructure.piglets * EMISSION_FACTORS.enteric.piglet);
+
+    // C. 粪便管理 (Manure Management)
+    const manureFactors = EMISSION_FACTORS.manure[farmManagement.manureSystem];
+    let manureEmissions = 
+      (herdStructure.sows * manureFactors.sow) +
+      (herdStructure.finishing * manureFactors.finishing) +
+      (herdStructure.piglets * manureFactors.piglet);
+
+    // 沼气回收抵扣 (论文提到如果边界包含发电替代，碳足迹会降低)
+    let energyOffset = 0;
+    if (farmManagement.manureSystem === 'biogas' && farmManagement.biogasRecovery) {
+      // 简单估算：假设回收产生的电力抵消了部分网电排放
+      // 论文案例中沼气发电量约为 6610 MWh
+      energyOffset = 6610000 * EMISSION_FACTORS.energy.electricity;
+    }
+
+    // D. 猪场能耗 (Energy Consumption)
+    const energyEmissions = 
+      (farmManagement.electricity * EMISSION_FACTORS.energy.electricity) +
+      (farmManagement.diesel * EMISSION_FACTORS.energy.diesel);
+
+    // 汇总
+    const totalEmissions = totalFeedEmissions + entericEmissions + manureEmissions + energyEmissions - energyOffset;
+    const cfPerKgLW = totalEmissions / productionData.annualOutputLW;
+
+    return {
+      totalEmissions,
+      cfPerKgLW,
+      breakdown: [
+        { name: '饲料生产', value: totalFeedEmissions },
+        { name: '肠道发酵', value: entericEmissions },
+        { name: '粪便管理', value: manureEmissions },
+        { name: '猪场能耗', value: energyEmissions },
+      ],
+      transportEmissions,
+      cropEmissions,
+      energyOffset
+    };
+  }, [productionData, herdStructure, feedInputs, farmManagement]);
+
+  // --- UI 组件 ---
+
+  return (
+    <div className="min-h-screen bg-gray-50 p-4 font-sans text-gray-800">
+      <div className="max-w-6xl mx-auto">
+        
+        {/* 标题头 */}
+        <header className="bg-emerald-700 text-white p-6 rounded-xl shadow-lg mb-6">
+          <div className="flex items-center gap-3">
+            <Leaf className="h-8 w-8" />
+            <div>
+              <h1 className="text-2xl font-bold">规模化生猪养殖碳足迹核算系统</h1>
+              <p className="text-emerald-100 text-sm mt-1">基于《中国规模化生猪养殖碳足迹评估方法与案例研究》 | 生命周期评价 (LCA)</p>
+            </div>
+          </div>
+        </header>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          
+          {/* 左侧：输入控制面板 */}
+          <div className="lg:col-span-1 space-y-4">
+            
+            {/* 模块1：基本参数 */}
+            <div className="bg-white p-5 rounded-lg shadow border border-gray-100">
+              <h3 className="font-bold text-emerald-800 flex items-center gap-2 mb-4">
+                <Calculator className="h-4 w-4" /> 生产基础数据
+              </h3>
+              <div className="space-y-3">
+                <div>
+                  <label className="text-xs font-semibold text-gray-500">年出栏总活重 (kg)</label>
+                  <input 
+                    type="number" 
+                    value={productionData.annualOutputLW}
+                    onChange={(e) => setProductionData({...productionData, annualOutputLW: Number(e.target.value)})}
+                    className="w-full mt-1 p-2 border rounded focus:ring-2 focus:ring-emerald-500 outline-none text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-gray-500">料肉比 (FCR)</label>
+                  <input 
+                    type="number" 
+                    step="0.1"
+                    value={productionData.fcr}
+                    onChange={(e) => setProductionData({...productionData, fcr: Number(e.target.value)})}
+                    className="w-full mt-1 p-2 border rounded focus:ring-2 focus:ring-emerald-500 outline-none text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-xs font-semibold text-gray-500">母猪存栏 (头)</label>
+                    <input 
+                      type="number" 
+                      value={herdStructure.sows}
+                      onChange={(e) => setHerdStructure({...herdStructure, sows: Number(e.target.value)})}
+                      className="w-full mt-1 p-2 border rounded text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-gray-500">育肥猪存栏 (头)</label>
+                    <input 
+                      type="number" 
+                      value={herdStructure.finishing}
+                      onChange={(e) => setHerdStructure({...herdStructure, finishing: Number(e.target.value)})}
+                      className="w-full mt-1 p-2 border rounded text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 模块2：饲料与运输 (论文强调的关键点) */}
+            <div className="bg-white p-5 rounded-lg shadow border border-gray-100">
+              <h3 className="font-bold text-emerald-800 flex items-center gap-2 mb-4">
+                <Truck className="h-4 w-4" /> 饲料生产与运输
+              </h3>
+              <div className="space-y-3 text-sm">
+                <div className="grid grid-cols-2 gap-2 items-center">
+                  <span className="text-gray-600">玉米比例 (%)</span>
+                  <input 
+                    type="number" value={feedInputs.cornRatio}
+                    onChange={(e) => setFeedInputs({...feedInputs, cornRatio: Number(e.target.value)})}
+                    className="p-1 border rounded w-full"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2 items-center">
+                  <span className="text-gray-600">玉米运输 (km)</span>
+                  <input 
+                    type="number" value={feedInputs.cornDist}
+                    onChange={(e) => setFeedInputs({...feedInputs, cornDist: Number(e.target.value)})}
+                    className="p-1 border rounded w-full"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2 items-center">
+                  <span className="text-gray-600">豆粕运输 (km)</span>
+                  <input 
+                    type="number" value={feedInputs.soyDist}
+                    onChange={(e) => setFeedInputs({...feedInputs, soyDist: Number(e.target.value)})}
+                    className="p-1 border rounded w-full"
+                  />
+                </div>
+                
+                {/* 减排情景滑块 */}
+                <div className="pt-2 border-t mt-2">
+                  <label className="flex justify-between text-xs font-bold text-blue-600 mb-1">
+                    <span>情景模拟：氮肥减量施用</span>
+                    <span>{feedInputs.fertilizerReduction}%</span>
+                  </label>
+                  <input 
+                    type="range" min="0" max="50" 
+                    value={feedInputs.fertilizerReduction}
+                    onChange={(e) => setFeedInputs({...feedInputs, fertilizerReduction: Number(e.target.value)})}
+                    className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                  />
+                  <p className="text-xs text-gray-400 mt-1">论文结论建议：减少过量施肥可降低约7%碳足迹</p>
+                </div>
+              </div>
+            </div>
+
+            {/* 模块3：粪便与能源 */}
+            <div className="bg-white p-5 rounded-lg shadow border border-gray-100">
+              <h3 className="font-bold text-emerald-800 flex items-center gap-2 mb-4">
+                <Droplet className="h-4 w-4" /> 粪便管理与能耗
+              </h3>
+              <div className="space-y-3 text-sm">
+                <div>
+                  <label className="block text-gray-600 mb-1">粪便处理系统</label>
+                  <select 
+                    value={farmManagement.manureSystem}
+                    onChange={(e) => setFarmManagement({...farmManagement, manureSystem: e.target.value})}
+                    className="w-full p-2 border rounded bg-white"
+                  >
+                    <option value="traditional">传统模式 (舍内深坑+氧化塘)</option>
+                    <option value="biogas">现代模式 (厌氧发酵+沼气回收)</option>
+                  </select>
+                </div>
+                
+                {farmManagement.manureSystem === 'biogas' && (
+                  <div className="flex items-center gap-2 mt-2">
+                    <input 
+                      type="checkbox" 
+                      checked={farmManagement.biogasRecovery}
+                      onChange={(e) => setFarmManagement({...farmManagement, biogasRecovery: e.target.checked})}
+                      className="w-4 h-4 text-emerald-600"
+                    />
+                    <span className="text-gray-600">包含沼气发电抵消排放</span>
+                  </div>
+                )}
+
+                <div className="mt-4 pt-2 border-t">
+                   <label className="text-xs font-semibold text-gray-500">年耗电量 (kWh)</label>
+                   <input 
+                      type="number" 
+                      value={farmManagement.electricity}
+                      onChange={(e) => setFarmManagement({...farmManagement, electricity: Number(e.target.value)})}
+                      className="w-full mt-1 p-2 border rounded"
+                    />
+                </div>
+              </div>
+            </div>
+
+          </div>
+
+          {/* 右侧：结果可视化 */}
+          <div className="lg:col-span-2 space-y-6">
+            
+            {/* 核心指标卡片 */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="bg-gradient-to-br from-emerald-600 to-teal-700 text-white p-6 rounded-xl shadow-lg">
+                <h2 className="text-lg opacity-90 mb-1">单位活重碳足迹 (Carbon Footprint)</h2>
+                <div className="flex items-end gap-2">
+                  <span className="text-5xl font-bold">{results.cfPerKgLW.toFixed(2)}</span>
+                  <span className="text-lg mb-2 opacity-80">kg CO₂-eq / kg LW</span>
+                </div>
+                <div className="mt-4 text-sm opacity-75 bg-white/20 p-2 rounded">
+                  论文案例参考值: 2.72 kg CO₂-eq
+                </div>
+              </div>
+
+              <div className="bg-white p-6 rounded-xl shadow border border-gray-100 flex flex-col justify-center">
+                 <div className="text-gray-500 text-sm mb-2">年温室气体排放总量</div>
+                 <div className="text-3xl font-bold text-gray-800">{(results.totalEmissions / 1000).toFixed(1)} <span className="text-base font-normal text-gray-500">吨 CO₂-eq</span></div>
+                 <div className="mt-4 flex gap-2 text-xs">
+                    <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded">饲料: {((results.breakdown[0].value / results.totalEmissions) * 100).toFixed(1)}%</span>
+                    <span className="px-2 py-1 bg-red-100 text-red-700 rounded">粪便: {((results.breakdown[2].value / results.totalEmissions) * 100).toFixed(1)}%</span>
+                 </div>
+              </div>
+            </div>
+
+            {/* 图表区域 */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              
+              {/* 排放来源分布 (饼图) */}
+              <div className="bg-white p-5 rounded-xl shadow border border-gray-100 min-h-[300px]">
+                <h3 className="font-bold text-gray-700 mb-4 flex items-center gap-2">
+                  <Activity className="w-4 h-4" /> 排放来源贡献分析
+                </h3>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={results.breakdown}
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={60}
+                        outerRadius={80}
+                        fill="#8884d8"
+                        paddingAngle={5}
+                        dataKey="value"
+                      >
+                        {results.breakdown.map((entry, index) => (
+                          <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                        ))}
+                      </Pie>
+                      <Tooltip formatter={(value) => value.toFixed(0) + " kg CO2-eq"} />
+                      <Legend />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <p className="text-xs text-gray-400 text-center mt-2">
+                  *饲料生产通常贡献最大 (46%~66%)
+                </p>
+              </div>
+
+              {/* 关键减排点分析 (饲料细分) */}
+              <div className="bg-white p-5 rounded-xl shadow border border-gray-100 min-h-[300px]">
+                <h3 className="font-bold text-gray-700 mb-4">饲料生产环节细分 (种植 vs 运输)</h3>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={[
+                        { name: '作物种植', value: results.cropEmissions },
+                        { name: '原料运输', value: results.transportEmissions },
+                      ]}
+                      margin={{ top: 5, right: 30, left: 20, bottom: 5 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="name" />
+                      <YAxis />
+                      <Tooltip />
+                      <Bar dataKey="value" fill="#82ca9d" radius={[4, 4, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="text-xs text-gray-500 mt-2 bg-yellow-50 p-2 rounded border border-yellow-100">
+                  <strong>减排建议：</strong> 论文指出，缩短饲料原料运输距离（如就地采购）和减少氮肥施用是降低饲料环节碳足迹的关键。
+                </div>
+              </div>
+            </div>
+
+            {/* 结论与建议面板 */}
+            <div className="bg-blue-50 p-5 rounded-xl border border-blue-100">
+              <h3 className="font-bold text-blue-800 mb-2 flex items-center gap-2">
+                <Info className="w-4 h-4" /> 论文结论与减排策略匹配度分析
+              </h3>
+              <ul className="list-disc list-inside text-sm text-blue-900 space-y-1">
+                <li>
+                  当前计算结果 <strong>{results.cfPerKgLW.toFixed(2)}</strong> 与论文案例值 (2.72) 
+                  {Math.abs(results.cfPerKgLW - 2.72) < 0.2 ? " 非常接近。" : " 存在差异，建议检查输入参数。"}
+                </li>
+                <li>
+                  <strong>粪便管理：</strong> 
+                  {farmManagement.manureSystem === 'biogas' 
+                    ? " 已采用厌氧发酵模式，相比传统模式可降低约76%的粪便管理排放。"
+                    : " 当前为传统模式，建议升级为厌氧发酵+沼气回收系统以显著减排。"}
+                </li>
+                <li>
+                  <strong>饲料运输：</strong> 当前玉米运输距离 {feedInputs.cornDist}km。如果能缩短至30km以内，可降低总碳足迹约11%。
+                </li>
+              </ul>
+            </div>
+
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default PigCarbonFootprintCalculator;
